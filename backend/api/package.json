@@ -22,7 +22,7 @@
   },
   "dependencies": {
     "@diu/shared": "0.1.0",
-    "@electric-sql/pglite": "^0.5.17",
+    "@electric-sql/pglite": "^0.6.1",
     "bcryptjs": "^3.0.2",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.5",
@@ -53,6 +53,6 @@
     "supertest": "^7.1.1",
     "tsx": "^4.20.3",
     "typescript": "~5.9.3",
-    "vitest": "^5.1.1"
+    "vitest": "^5.1.2"
   }
 }
