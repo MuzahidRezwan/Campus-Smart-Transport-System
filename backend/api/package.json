@@ -22,7 +22,7 @@
   },
   "dependencies": {
     "@diu/shared": "0.1.0",
-    "@electric-sql/pglite": "^0.5.17",
+    "@electric-sql/pglite": "^0.6.1",
     "bcryptjs": "^3.0.2",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.5",
@@ -31,7 +31,7 @@
     "express": "^5.1.0",
     "express-rate-limit": "^8.7.5",
     "helmet": "^8.1.0",
-    "jose": "^6.0.11",
+    "jose": "^6.3.0",
     "multer": "^2.0.2",
     "node-cron": "^4.6.0",
     "otplib": "^12.0.1",
@@ -53,6 +53,6 @@
     "supertest": "^7.1.1",
     "tsx": "^4.20.3",
     "typescript": "~5.9.3",
-    "vitest": "^5.1.1"
+    "vitest": "^5.1.2"
   }
 }
