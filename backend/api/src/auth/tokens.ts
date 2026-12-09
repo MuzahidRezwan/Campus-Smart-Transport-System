@@ -8,9 +8,38 @@ import { and, eq, isNull } from 'drizzle-orm';
 import { SignJWT, jwtVerify } from 'jose';
 import type { AuthTokens, UserRole } from '@diu/shared';
 import type { AppContext } from '../context.js';
-import { refreshTokens } from '../db/schema.js';
-import { randomToken, sha256 } from '../lib/crypto.js';
+import { refreshTokens, userProfiles, users } from '../db/schema.js';
+import { randomToken, sha256, signStateless, verifyStateless } from '../lib/crypto.js';
+import { linkCard } from '../lib/id-card.js';
 import { unauthorized } from '../lib/errors.js';
+
+export const isStatelessDemo = (ctx: AppContext) => !ctx.config.DATABASE_URL && ctx.config.DEMO_MODE;
+
+export async function ensureDemoUser(ctx: AppContext, universityId: string, roleHint?: string) {
+  const cols = { id: users.id, role: users.role, universityId: users.universityId, name: users.name, isActive: users.isActive };
+  const [existing] = await ctx.db.select(cols).from(users).where(eq(users.universityId, universityId));
+  if (existing) return existing;
+  if (!isStatelessDemo(ctx) || roleHint === 'authority') return null;
+  const person = await ctx.directory.lookup(universityId).catch(() => null);
+  if (!person || person.role === 'authority') return null;
+  const [created] = await ctx.db.insert(users)
+    .values({ universityId: person.universityId, name: person.name, role: person.role, category: person.category, lastLoginAt: new Date() })
+    .onConflictDoNothing()
+    .returning(cols);
+  const resolved = created ?? (await ctx.db.select(cols).from(users).where(eq(users.universityId, universityId)))[0];
+  if (resolved) {
+    const profile = {
+      department: person.department ?? null, program: person.program ?? null, batch: person.batch ?? null, section: person.section ?? null,
+      teacherInitial: person.teacherInitial ?? null, designation: person.designation ?? null, phone: person.phone ?? null,
+      email: person.email ?? null, photoUrl: person.photoUrl ?? null, syncedAt: new Date(),
+    };
+    await ctx.db.insert(userProfiles).values({ userId: resolved.id, ...profile }).onConflictDoUpdate({ target: userProfiles.userId, set: profile });
+    if (person.registrationNumber) {
+      await linkCard(ctx.db, ctx.config.dataKey, { userId: resolved.id, kind: 'barcode', raw: person.registrationNumber, source: 'directory' }).catch(() => undefined);
+    }
+  }
+  return resolved ?? null;
+}
 
 const ISSUER = 'diu-transport';
 const AUDIENCE = 'diu-transport-api';
@@ -42,10 +71,12 @@ export async function verifyAccessToken(ctx: AppContext, token: string): Promise
   }
 }
 
-async function storeRefresh(ctx: AppContext, userId: string, familyId: string, req: Request): Promise<string> {
-  const raw = randomToken(32);
+async function storeRefresh(ctx: AppContext, user: { id: string; role: UserRole; universityId: string }, familyId: string, req: Request): Promise<string> {
+  const raw = isStatelessDemo(ctx)
+    ? `dm1_${signStateless(ctx.config.dataKey, 'refresh', { u: user.universityId, r: user.role, f: familyId }, ctx.config.REFRESH_TOKEN_TTL_DAYS * 86_400)}`
+    : randomToken(32);
   await ctx.db.insert(refreshTokens).values({
-    userId,
+    userId: user.id,
     familyId,
     tokenHash: sha256(raw),
     expiresAt: new Date(Date.now() + ctx.config.REFRESH_TOKEN_TTL_DAYS * 86_400_000),
@@ -75,7 +106,7 @@ export async function issueSession(
   familyId: string = crypto.randomUUID(),
 ): Promise<AuthTokens> {
   const accessToken = await signAccessToken(ctx, { sub: user.id, role: user.role, uid: user.universityId });
-  const refresh = await storeRefresh(ctx, user.id, familyId, req);
+  const refresh = await storeRefresh(ctx, user, familyId, req);
   if (client === 'web') setRefreshCookie(ctx, res, refresh);
   return { accessToken, expiresIn: ctx.config.ACCESS_TOKEN_TTL_SECONDS, ...(client === 'mobile' ? { refreshToken: refresh } : {}) };
 }
@@ -83,7 +114,23 @@ export async function issueSession(
 /** Exchanges a refresh token for a new pair. Reuse of an old token kills the family. */
 export async function rotateRefresh(ctx: AppContext, raw: string): Promise<{ userId: string; familyId: string }> {
   const [row] = await ctx.db.select().from(refreshTokens).where(eq(refreshTokens.tokenHash, sha256(raw)));
-  if (!row || row.revokedAt || row.expiresAt < new Date()) throw unauthorized();
+  if (!row) {
+    if (isStatelessDemo(ctx) && raw.startsWith('dm1_')) {
+      const parsed = verifyStateless<{ u: string; r: string; f: string }>(ctx.config.dataKey, 'refresh', raw.slice(4));
+      if (parsed?.u && parsed?.f) {
+        const user = await ensureDemoUser(ctx, parsed.u, parsed.r);
+        if (user && user.isActive) {
+          await ctx.db.insert(refreshTokens).values({
+            userId: user.id, familyId: parsed.f, tokenHash: sha256(raw),
+            expiresAt: new Date(Date.now() + ctx.config.REFRESH_TOKEN_TTL_DAYS * 86_400_000), usedAt: new Date(),
+          }).onConflictDoNothing();
+          return { userId: user.id, familyId: parsed.f };
+        }
+      }
+    }
+    throw unauthorized();
+  }
+  if (row.revokedAt || row.expiresAt < new Date()) throw unauthorized();
   if (row.usedAt) {
     await revokeFamily(ctx, row.familyId);
     throw unauthorized('This session was used somewhere else and has been closed for safety. Sign in again.');
@@ -107,7 +154,11 @@ export async function revokeAllForUser(ctx: AppContext, userId: string) {
 
 export async function familyOf(ctx: AppContext, raw: string): Promise<string | null> {
   const [row] = await ctx.db.select({ familyId: refreshTokens.familyId }).from(refreshTokens).where(eq(refreshTokens.tokenHash, sha256(raw)));
-  return row?.familyId ?? null;
+  if (row?.familyId) return row.familyId;
+  if (isStatelessDemo(ctx) && raw.startsWith('dm1_')) {
+    return verifyStateless<{ f?: string }>(ctx.config.dataKey, 'refresh', raw.slice(4))?.f ?? null;
+  }
+  return null;
 }
 
 export function clearRefreshCookie(ctx: AppContext, res: Response) {

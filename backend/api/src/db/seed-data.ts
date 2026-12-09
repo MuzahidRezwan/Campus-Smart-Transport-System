@@ -4,6 +4,7 @@
  * tests use the small 'sample' timetable below, whose times stay fixed.
  * Also: one semester, three operators, a sample fleet, fee rules and the main admin.
  */
+import { createHash } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import { ALL_PERMISSIONS, dhakaDate, parseHHMM, type UserCategory } from '@diu/shared';
 import type { DB } from './client.js';
@@ -49,18 +50,31 @@ export function currentTrimester(today = dhakaDate()) {
   return { code: `${name.toUpperCase()}-${year}`, name: `${name} ${year}`, startsOn: `${year}-${first}`, endsOn: `${year}-${last}` };
 }
 
+export function deterministicUuid(key: string): string {
+  const h = createHash('sha256').update(`diu-demo:${key}`).digest();
+  h[6] = (h[6]! & 0x0f) | 0x40;
+  h[8] = (h[8]! & 0x3f) | 0x80;
+  const hex = h.subarray(0, 16).toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
 export async function seed(db: DB, opts: {
   adminPassword: string;
   semester?: { code: string; name: string; startsOn: string; endsOn: string };
   /** 'diu' (default): the published DIU timetable. 'sample': the fixed test timetable. */
   timetable?: 'diu' | 'sample';
+  /** Assign fixed UUIDs derived from natural keys (keeps multi-instance serverless PGlite consistent). */
+  deterministic?: boolean;
 }): Promise<SeedResult> {
+  const idOf = (key: string) => (opts.deterministic ? { id: deterministicUuid(key) } : {});
   const timetable = opts.timetable ?? 'diu';
   const sem = opts.semester ?? currentTrimester();
-  const [semester] = await db.insert(semesters).values({ ...sem, isCurrent: true }).returning();
+  const [semester] = await db.insert(semesters).values({ ...idOf(`sem:${sem.code}`), ...sem, isCurrent: true }).returning();
 
   const ops = await db.insert(operators).values([
-    { code: 'H', name: 'Hanif', color: '#4f46e5' }, { code: 'M', name: 'Monir', color: '#0b8f83' }, { code: 'S', name: 'Surjomukhi', color: '#d9620c' },
+    { ...idOf('op:H'), code: 'H', name: 'Hanif', color: '#4f46e5' },
+    { ...idOf('op:M'), code: 'M', name: 'Monir', color: '#0b8f83' },
+    { ...idOf('op:S'), code: 'S', name: 'Surjomukhi', color: '#d9620c' },
   ]).returning();
   const opId = Object.fromEntries(ops.map((o) => [o.code, o.id]));
   const fleet: { code: string; op: string; cap: number; pool: 'student' | 'faculty' }[] = [
@@ -81,19 +95,20 @@ export async function seed(db: DB, opts: {
     );
   }
   const busRows = await db.insert(buses).values(fleet.map((b, i) => ({
-    code: b.code, operatorId: opId[b.op]!, seatCapacity: b.cap, pool: b.pool, driverName: `Driver ${i + 1}`, driverPhone: `0171${String(1000000 + i * 37).slice(0, 7)}`,
+    ...idOf(`bus:${b.code}`), code: b.code, operatorId: opId[b.op]!, seatCapacity: b.cap, pool: b.pool, driverName: `Driver ${i + 1}`, driverPhone: `0171${String(1000000 + i * 37).slice(0, 7)}`,
   }))).returning({ id: buses.id, code: buses.code });
 
   const routeIds: Record<string, string> = {};
   const slotIds: Record<string, string> = {};
   if (timetable === 'diu') {
     for (const r of DIU_TIMETABLE) {
-      const [row] = await db.insert(routes).values({ code: r.code, name: r.name, kind: r.kind, durationMinutes: r.durationMinutes }).returning();
+      const [row] = await db.insert(routes).values({ ...idOf(`route:${r.code}`), code: r.code, name: r.name, kind: r.kind, durationMinutes: r.durationMinutes }).returning();
       routeIds[r.code] = row!.id;
-      await db.insert(routeStops).values([...r.stops.map(([name, lat, lng]) => ({ name, lat, lng })), DSC_STOP].map((s, i) => ({ routeId: row!.id, seq: i + 1, ...s })));
+      await db.insert(routeStops).values([...r.stops.map(([name, lat, lng]) => ({ name, lat, lng })), DSC_STOP].map((s, i) => ({ ...idOf(`stop:${r.code}:${i + 1}`), routeId: row!.id, seq: i + 1, ...s })));
       for (const t of r.trips) {
         const audience = t.employeesOnly ? 'faculty' as const : 'student' as const;
         const [slot] = await db.insert(timeSlots).values({
+          ...idOf(`slot:${r.code}|${audience}|${t.dir}|${t.at}|${t.days}`),
           routeId: row!.id, direction: t.dir, audience, departureMinutes: parseHHMM(t.at), weekdays: weekdaysFor(t.days),
           semesterId: semester!.id, note: t.note ?? null,
         }).returning({ id: timeSlots.id });
@@ -103,9 +118,9 @@ export async function seed(db: DB, opts: {
   }
   for (const r of timetable === 'sample' ? SAMPLE_ROUTES : []) {
     const shuttle = 'shuttle' in r && r.shuttle;
-    const [row] = await db.insert(routes).values({ code: r.code, name: r.name, kind: shuttle ? 'shuttle' : 'regular', durationMinutes: r.durationMinutes }).returning();
+    const [row] = await db.insert(routes).values({ ...idOf(`route:${r.code}`), code: r.code, name: r.name, kind: shuttle ? 'shuttle' : 'regular', durationMinutes: r.durationMinutes }).returning();
     routeIds[r.code] = row!.id;
-    await db.insert(routeStops).values([...r.stops.map(([name, lat, lng]) => ({ name, lat, lng })), DSC].map((s, i) => ({ routeId: row!.id, seq: i + 1, ...s })));
+    await db.insert(routeStops).values([...r.stops.map(([name, lat, lng]) => ({ name, lat, lng })), DSC].map((s, i) => ({ ...idOf(`stop:${r.code}:${i + 1}`), routeId: row!.id, seq: i + 1, ...s })));
     for (const aud of ['student', 'faculty'] as const) {
       if (aud === 'faculty' && (shuttle || r.code === 'R-05')) continue;
       for (const dir of ['to_campus', 'from_campus'] as const) {
@@ -113,19 +128,19 @@ export async function seed(db: DB, opts: {
           let dep = parseHHMM(wave);
           if (dir === 'to_campus') dep -= r.early;
           if (shuttle) dep += 15;
-          const [slot] = await db.insert(timeSlots).values({ routeId: row!.id, direction: dir, audience: aud, departureMinutes: dep, weekdays: SERVICE_DAYS, semesterId: semester!.id }).returning({ id: timeSlots.id });
+          const [slot] = await db.insert(timeSlots).values({ ...idOf(`slot:${r.code}|${aud}|${dir}|${wave}`), routeId: row!.id, direction: dir, audience: aud, departureMinutes: dep, weekdays: SERVICE_DAYS, semesterId: semester!.id }).returning({ id: timeSlots.id });
           slotIds[`${r.code}|${aud}|${dir}|${wave}`] = slot!.id;
         }
       }
     }
   }
 
-  await db.insert(feeRules).values(Object.entries(SAMPLE_FEES).map(([category, amountBdt]) => ({ semesterId: semester!.id, category: category as UserCategory, amountBdt })));
+  await db.insert(feeRules).values(Object.entries(SAMPLE_FEES).map(([category, amountBdt]) => ({ ...idOf(`fee:${sem.code}:${category}`), semesterId: semester!.id, category: category as UserCategory, amountBdt })));
 
   // Every DIU department's notice page, where class routines are published.
-  await addDiuDepartmentSources(db);
+  await addDiuDepartmentSources(db, { deterministic: opts.deterministic });
 
-  const [admin] = await db.insert(users).values({ universityId: '710215', name: 'Mr. Anisur Rahman', role: 'authority' }).returning({ id: users.id });
+  const [admin] = await db.insert(users).values({ ...idOf('user:710215'), universityId: '710215', name: 'Mr. Anisur Rahman', role: 'authority' }).returning({ id: users.id });
   await db.insert(adminAccounts).values({
     userId: admin!.id, designation: 'Transport Head', passwordHash: await bcrypt.hash(opts.adminPassword, 10), isMainAdmin: true,
     mustChangePassword: false, permissions: [...ALL_PERMISSIONS],

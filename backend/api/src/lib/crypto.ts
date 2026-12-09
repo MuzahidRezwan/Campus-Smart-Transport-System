@@ -28,3 +28,26 @@ export function decrypt(key: Buffer, payload: string): string {
   decipher.setAuthTag(Buffer.from(tag, 'base64url'));
   return Buffer.concat([decipher.update(Buffer.from(ct, 'base64url')), decipher.final()]).toString('utf8');
 }
+
+/** Signs a compact URL-safe token (`[A-Za-z0-9_-]+`) for multi-instance demo handoffs and cookies. */
+export function signStateless(key: Buffer, scope: string, payload: unknown, ttlSeconds: number): string {
+  const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
+  const body = Buffer.from(JSON.stringify({ e: exp, p: payload }), 'utf8').toString('base64url');
+  const tag = createHmac('sha256', key).update(`${scope}:${body}`).digest().subarray(0, 16).toString('base64url');
+  return `${body}${tag}`;
+}
+
+export function verifyStateless<T = Record<string, unknown>>(key: Buffer, scope: string, token: string): T | null {
+  if (token.length <= 22 || !/^[A-Za-z0-9_-]+$/.test(token)) return null;
+  const body = token.slice(0, -22);
+  const tag = token.slice(-22);
+  const expected = createHmac('sha256', key).update(`${scope}:${body}`).digest().subarray(0, 16).toString('base64url');
+  if (!safeEqual(tag, expected)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as { e?: number; p?: T };
+    if (typeof parsed.e !== 'number' || parsed.e * 1000 <= Date.now()) return null;
+    return (parsed.p as T) ?? null;
+  } catch {
+    return null;
+  }
+}

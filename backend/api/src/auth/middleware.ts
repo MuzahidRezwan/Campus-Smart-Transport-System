@@ -4,7 +4,7 @@ import { hasPermission, type Permission, type UserRole } from '@diu/shared';
 import type { AppContext } from '../context.js';
 import { adminAccounts, users } from '../db/schema.js';
 import { forbidden, unauthorized } from '../lib/errors.js';
-import { verifyAccessToken } from './tokens.js';
+import { ensureDemoUser, isStatelessDemo, verifyAccessToken } from './tokens.js';
 
 export interface AuthInfo {
   userId: string;
@@ -35,8 +35,11 @@ export function authenticate(ctx: AppContext): RequestHandler {
     const token = header.startsWith('Bearer ') ? header.slice(7) : '';
     if (!token) throw unauthorized('Sign in first');
     const claims = await verifyAccessToken(ctx, token);
-    const [user] = await ctx.db.select({ id: users.id, role: users.role, universityId: users.universityId, name: users.name, isActive: users.isActive })
+    let [user] = await ctx.db.select({ id: users.id, role: users.role, universityId: users.universityId, name: users.name, isActive: users.isActive })
       .from(users).where(eq(users.id, claims.sub));
+    if (!user && isStatelessDemo(ctx) && claims.uid) {
+      user = (await ensureDemoUser(ctx, claims.uid, claims.role)) ?? undefined;
+    }
     if (!user || !user.isActive) throw unauthorized('This account is not active');
     req.auth = { userId: user.id, role: user.role, universityId: user.universityId, name: user.name };
     if (user.role === 'authority') {

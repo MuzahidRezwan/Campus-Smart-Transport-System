@@ -2,12 +2,14 @@
 import { and, eq, gt, isNull } from 'drizzle-orm';
 import type { DB } from '../db/client.js';
 import { authHandoffs } from '../db/schema.js';
-import { randomToken, sha256 } from '../lib/crypto.js';
+import { randomToken, sha256, signStateless, verifyStateless } from '../lib/crypto.js';
 
 export type HandoffKind = 'oauth_state' | 'login_code' | 'totp_challenge';
 
-export async function createHandoff(db: DB, kind: HandoffKind, payload: Record<string, unknown>, ttlSeconds: number) {
-  const key = randomToken(32);
+export async function createHandoff(db: DB, kind: HandoffKind, payload: Record<string, unknown>, ttlSeconds: number, statelessKey?: Buffer) {
+  const key = statelessKey && (kind === 'oauth_state' || kind === 'login_code')
+    ? signStateless(statelessKey, kind, payload, ttlSeconds)
+    : randomToken(32);
   const [row] = await db.insert(authHandoffs).values({
     kind,
     keyHash: sha256(`${kind}:${key}`),
@@ -18,11 +20,26 @@ export async function createHandoff(db: DB, kind: HandoffKind, payload: Record<s
 }
 
 /** Marks the value used and returns its payload, or null if unknown, used or expired. */
-export async function consumeHandoff<T = Record<string, unknown>>(db: DB, kind: HandoffKind, key: string): Promise<T | null> {
+export async function consumeHandoff<T = Record<string, unknown>>(db: DB, kind: HandoffKind, key: string, statelessKey?: Buffer): Promise<T | null> {
+  const keyHash = sha256(`${kind}:${key}`);
   const rows = await db.update(authHandoffs).set({ usedAt: new Date() })
-    .where(and(eq(authHandoffs.keyHash, sha256(`${kind}:${key}`)), isNull(authHandoffs.usedAt), gt(authHandoffs.expiresAt, new Date())))
+    .where(and(eq(authHandoffs.keyHash, keyHash), isNull(authHandoffs.usedAt), gt(authHandoffs.expiresAt, new Date())))
     .returning({ payload: authHandoffs.payload });
-  return (rows[0]?.payload as T | undefined) ?? null;
+  if (rows[0]?.payload) return rows[0].payload as T;
+
+  if (!statelessKey || (kind !== 'oauth_state' && kind !== 'login_code')) return null;
+  const [seen] = await db.select({ id: authHandoffs.id }).from(authHandoffs).where(eq(authHandoffs.keyHash, keyHash));
+  if (seen) return null;
+  const verified = verifyStateless<T>(statelessKey, kind, key);
+  if (!verified) return null;
+  const recorded = await db.insert(authHandoffs).values({
+    kind,
+    keyHash,
+    payload: verified as Record<string, unknown>,
+    expiresAt: new Date(Date.now() + 600_000),
+    usedAt: new Date(),
+  }).onConflictDoNothing().returning({ id: authHandoffs.id });
+  return recorded.length ? verified : null;
 }
 
 /** Reads a challenge by id without consuming it (2FA allows a few attempts). */

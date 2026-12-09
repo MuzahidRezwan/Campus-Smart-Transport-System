@@ -17,7 +17,7 @@ import { decrypt, encrypt, randomToken } from '../lib/crypto.js';
 import { HttpError, badRequest, forbidden, parse, unauthorized } from '../lib/errors.js';
 import { closeHandoff, consumeHandoff, createHandoff, peekHandoffById, updateHandoffPayload } from './handoffs.js';
 import { authenticate } from './middleware.js';
-import { REFRESH_COOKIE, clearRefreshCookie, familyOf, issueSession, revokeAllForUser, revokeFamily, rotateRefresh } from './tokens.js';
+import { REFRESH_COOKIE, clearRefreshCookie, ensureDemoUser, familyOf, isStatelessDemo, issueSession, revokeAllForUser, revokeFamily, rotateRefresh } from './tokens.js';
 import { linkCard } from '../lib/id-card.js';
 
 authenticator.options = { window: 1 };
@@ -32,9 +32,10 @@ const timingHash = () => (timingHashP ??= bcrypt.hash(randomToken(16), 12));
 
 export function authRouter(ctx: AppContext): Router {
   const r = Router();
-  const limiter = rateLimit({ windowMs: 60_000, limit: ctx.config.NODE_ENV === 'test' ? 1000 : 20, standardHeaders: 'draft-7', legacyHeaders: false });
+  const limiter = rateLimit({ windowMs: 60_000, limit: ctx.config.NODE_ENV === 'test' ? 1000 : ctx.config.DEMO_MODE ? 120 : 20, standardHeaders: 'draft-7', legacyHeaders: false });
   r.use(limiter);
   const callbackUrl = ctx.config.apiUrl('/auth/sso/callback');
+  const statelessKey = isStatelessDemo(ctx) ? ctx.config.dataKey : undefined;
 
   /* ---------- riders: university SSO ---------- */
 
@@ -42,7 +43,7 @@ export function authRouter(ctx: AppContext): Router {
     const client = parse(clientSchema, req.query.client);
     const verifier = randomToken(48);
     const challenge = createHash('sha256').update(verifier).digest('base64url');
-    const { key: state } = await createHandoff(ctx.db, 'oauth_state', { verifier, client }, 600);
+    const { key: state } = await createHandoff(ctx.db, 'oauth_state', { verifier, client }, 600, statelessKey);
     const authorizationUrl = await ctx.sso.authorizationUrl({ state, codeChallenge: challenge, redirectUri: callbackUrl });
     res.json({ authorizationUrl });
   });
@@ -64,7 +65,7 @@ export function authRouter(ctx: AppContext): Router {
 
   r.get('/sso/callback', async (req, res) => {
     const q = parse(z.object({ state: z.string().min(16), code: z.string().optional(), mock_id: z.string().optional(), error: z.string().optional() }), req.query);
-    const st = await consumeHandoff<{ verifier: string; client: 'web' | 'mobile' }>(ctx.db, 'oauth_state', q.state);
+    const st = await consumeHandoff<{ verifier: string; client: 'web' | 'mobile' }>(ctx.db, 'oauth_state', q.state, statelessKey);
     if (!st) throw badRequest('This sign-in link has expired. Start again.');
     const target = st.client === 'mobile' ? ctx.config.MOBILE_REDIRECT_URI : new URL('/auth/callback', ctx.config.WEB_APP_URL).toString();
     const fail = (reason: string) => res.redirect(303, `${target}?error=${encodeURIComponent(reason)}`);
@@ -110,17 +111,23 @@ export function authRouter(ctx: AppContext): Router {
       if (linked === 'taken') req.log?.warn({ userId }, 'ID card number from the directory is linked to another rider; left unchanged');
     }
 
-    const { key: loginCode } = await createHandoff(ctx.db, 'login_code', { userId, client: st.client }, 120);
+    const loginPayload = statelessKey ? { u: person.universityId, c: st.client } : { userId, client: st.client };
+    const { key: loginCode } = await createHandoff(ctx.db, 'login_code', loginPayload, 120, statelessKey);
     res.redirect(303, `${target}?code=${encodeURIComponent(loginCode)}`);
   });
 
   r.post('/sso/complete', async (req, res) => {
-    const body = parse(z.object({ code: z.string().min(20).max(100) }), req.body);
-    const p = await consumeHandoff<{ userId: string; client: 'web' | 'mobile' }>(ctx.db, 'login_code', body.code);
+    const body = parse(z.object({ code: z.string().min(20).max(200) }), req.body);
+    const p = await consumeHandoff<{ userId?: string; u?: string; client?: 'web' | 'mobile'; c?: 'web' | 'mobile' }>(ctx.db, 'login_code', body.code, statelessKey);
     if (!p) throw unauthorized('This sign-in code has expired. Start again.');
-    const [user] = await ctx.db.select().from(users).where(eq(users.id, p.userId));
+    const client = p.client ?? p.c ?? 'web';
+    let user = p.userId ? (await ctx.db.select().from(users).where(eq(users.id, p.userId)))[0] : undefined;
+    if (!user && statelessKey && p.u) {
+      const resolved = await ensureDemoUser(ctx, p.u);
+      if (resolved) [user] = await ctx.db.select().from(users).where(eq(users.id, resolved.id));
+    }
     if (!user || !user.isActive) throw unauthorized('This account is not active');
-    res.json(await issueSession(ctx, user, req, res, p.client));
+    res.json(await issueSession(ctx, user, req, res, client));
   });
 
   /* ---------- authority: password, then TOTP ---------- */

@@ -36,8 +36,9 @@ async function ensureDemoReady(ctx: AppContext): Promise<void> {
     const count = Number(((existing as unknown as { rows: { n: number }[] }).rows[0] ?? { n: 0 }).n);
     if (count > 0) return;
 
-    const seeded = await seed(ctx.db, { adminPassword: ctx.config.DEMO_ADMIN_PASSWORD ?? 'diu-demo-2026' });
-    await populateDemoData(ctx.db, ctx.config.dataKey);
+    const deterministic = !ctx.config.DATABASE_URL;
+    const seeded = await seed(ctx.db, { adminPassword: ctx.config.DEMO_ADMIN_PASSWORD ?? 'diu-demo-2026', deterministic });
+    await populateDemoData(ctx.db, ctx.config.dataKey, { deterministic });
 
     const today = dhakaDate();
     try {
