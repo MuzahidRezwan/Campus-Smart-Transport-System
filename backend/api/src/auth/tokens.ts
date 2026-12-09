@@ -58,7 +58,7 @@ async function storeRefresh(ctx: AppContext, userId: string, familyId: string, r
 function setRefreshCookie(ctx: AppContext, res: Response, raw: string) {
   res.cookie(REFRESH_COOKIE, raw, {
     httpOnly: true,
-    secure: ctx.config.isProd,
+    secure: ctx.config.isProd || ctx.config.PUBLIC_API_URL.startsWith('https://'),
     sameSite: 'strict',
     path: `${ctx.config.basePath}/auth`,
     maxAge: ctx.config.REFRESH_TOKEN_TTL_DAYS * 86_400_000,

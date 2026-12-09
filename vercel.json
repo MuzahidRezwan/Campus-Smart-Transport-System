@@ -1,0 +1,61 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "services": {
+    "web": {
+      "root": "frontend/web",
+      "framework": "vite",
+      "installCommand": "([ -d shared ] || cd ../..) && npm ci --include=dev",
+      "buildCommand": "([ -d shared ] || cd ../..) && npm run build -w @diu/shared && VITE_API_URL=/api npm run build -w @diu/web",
+      "outputDirectory": "dist",
+      "rewrites": [
+        { "source": "/(.*)", "destination": "/index.html" }
+      ]
+    },
+    "api": {
+      "root": "backend/api",
+      "framework": "express",
+      "entrypoint": "src/index.ts",
+      "installCommand": "([ -d shared ] || cd ../..) && npm ci --include=dev",
+      "buildCommand": "([ -d shared ] || cd ../..) && npm run build -w @diu/shared",
+      "functions": {
+        "src/index.ts": {
+          "includeFiles": "drizzle/**"
+        }
+      },
+      "bindings": [
+        {
+          "type": "service",
+          "service": "ml",
+          "format": "url",
+          "env": "ML_SERVICE_URL"
+        }
+      ]
+    },
+    "ml": {
+      "root": "backend/ml",
+      "framework": "fastapi",
+      "functions": {
+        "app/main.py": {
+          "excludeFiles": "{tests/**,__pycache__/**,**/*.pyc}"
+        }
+      }
+    }
+  },
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": { "service": "api" } },
+    { "source": "/(.*)", "destination": { "service": "web" } }
+  ],
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        { "key": "X-Frame-Options", "value": "DENY" },
+        { "key": "X-Content-Type-Options", "value": "nosniff" },
+        { "key": "X-XSS-Protection", "value": "1; mode=block" },
+        { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" },
+        { "key": "Strict-Transport-Security", "value": "max-age=31536000; includeSubDomains; preload" },
+        { "key": "Permissions-Policy", "value": "camera=(), microphone=(), geolocation=()" }
+      ]
+    }
+  ]
+}

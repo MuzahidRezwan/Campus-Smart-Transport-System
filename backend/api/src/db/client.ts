@@ -1,5 +1,5 @@
-import { mkdirSync, readFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sql } from 'drizzle-orm';
 import type { PgDatabase } from 'drizzle-orm/pg-core';
@@ -18,8 +18,19 @@ export interface Database {
   close(): Promise<void>;
 }
 
-export const MIGRATIONS_DIR = fileURLToPath(new URL('../../drizzle', import.meta.url));
-const GRANTS_FILE = fileURLToPath(new URL('../../drizzle/grants.sql', import.meta.url));
+function resolveAsset(rel: string, fallbackSubpath: string): string {
+  const candidates = [
+    fileURLToPath(new URL(rel, import.meta.url)),
+    resolve(process.cwd(), fallbackSubpath),
+    resolve(process.cwd(), 'backend/api', fallbackSubpath),
+    fileURLToPath(new URL(`./${fallbackSubpath}`, import.meta.url)),
+    fileURLToPath(new URL(`../${fallbackSubpath}`, import.meta.url)),
+  ];
+  return candidates.find((p) => existsSync(p)) ?? candidates[0]!;
+}
+
+export const MIGRATIONS_DIR = resolveAsset('../../drizzle', 'drizzle');
+const GRANTS_FILE = resolveAsset('../../drizzle/grants.sql', 'drizzle/grants.sql');
 
 /**
  * Re-applies table grants for the production roles (drizzle/grants.sql).
@@ -51,9 +62,11 @@ export async function connect(opts: {
   if (opts.databaseUrl) {
     const { Pool } = await import('pg');
     const { drizzle } = await import('drizzle-orm/node-postgres');
-    const pool = new Pool({ connectionString: opts.databaseUrl, max: 20 });
+    const poolMax = process.env.VERCEL ? 5 : 20;
+    const idleTimeoutMillis = process.env.VERCEL ? 10_000 : 30_000;
+    const pool = new Pool({ connectionString: opts.databaseUrl, max: poolMax, idleTimeoutMillis });
     const adminPool = opts.adminDatabaseUrl && opts.adminDatabaseUrl !== opts.databaseUrl
-      ? new Pool({ connectionString: opts.adminDatabaseUrl, max: 10 })
+      ? new Pool({ connectionString: opts.adminDatabaseUrl, max: process.env.VERCEL ? 5 : 10, idleTimeoutMillis })
       : pool;
     // An idle connection that the server closes (restart, failover) emits 'error' on the pool;
     // without a listener that error would crash the whole process.

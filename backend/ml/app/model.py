@@ -94,15 +94,27 @@ class ModelStore:
 
     def __init__(self, root: str | os.PathLike | None = None):
         self.root = Path(root or os.environ.get("MODEL_DIR", Path(__file__).resolve().parent.parent / "artifacts"))
-        self.root.mkdir(parents=True, exist_ok=True)
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
         self._cache: TrainedModel | None = None
 
     def save(self, model: TrainedModel, promote: bool) -> Path:
-        path = self.root / f"{model.version}.joblib"
-        joblib.dump(model, path)
-        (self.root / f"{model.version}.metrics.json").write_text(json.dumps(model.metrics, indent=2))
+        target = self.root
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            path = target / f"{model.version}.joblib"
+            joblib.dump(model, path)
+        except OSError:
+            target = Path("/tmp/diu-ml-artifacts")
+            target.mkdir(parents=True, exist_ok=True)
+            self.root = target
+            path = target / f"{model.version}.joblib"
+            joblib.dump(model, path)
+        (target / f"{model.version}.metrics.json").write_text(json.dumps(model.metrics, indent=2))
         if promote:
-            (self.root / "latest.json").write_text(json.dumps({"version": model.version, "file": path.name}))
+            (target / "latest.json").write_text(json.dumps({"version": model.version, "file": path.name}))
             self._cache = model
         return path
 

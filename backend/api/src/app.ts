@@ -48,7 +48,16 @@ export function createApp(ctx: AppContext) {
     serializers: { req: (req) => ({ id: req.id, method: req.method, url: req.url }) },
     autoLogging: ctx.config.NODE_ENV !== 'test',
   }));
-  app.use(helmet());
+  app.use(helmet({
+    frameguard: { action: 'deny' },
+    hsts: { maxAge: 31536000, includeSubDomains: true, preload: true },
+    referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
+  }));
+  app.use((_req, res, next) => {
+    res.setHeader('X-XSS-Protection', '1; mode=block');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
   app.use(cors({ origin: ctx.config.corsOrigins, credentials: true }));
   app.use(cookieParser());
   // Keep the raw bytes: GPS trackers sign the exact body they send.
