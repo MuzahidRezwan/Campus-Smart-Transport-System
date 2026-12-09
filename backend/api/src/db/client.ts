@@ -64,20 +64,23 @@ export async function applyGrants(db: DB): Promise<boolean> {
   return true;
 }
 
+type WasmCompiler = { compile(bytes: Uint8Array): Promise<WebAssembly.Module> };
 let pgliteBundleP: Promise<{ pgliteWasmModule: WebAssembly.Module; initdbWasmModule: WebAssembly.Module; dataBytes: Buffer } | null> | null = null;
 
 async function loadPgliteBundle() {
   if (!pgliteBundleP) {
     pgliteBundleP = (async () => {
       try {
+        const wasm = (globalThis as unknown as { WebAssembly?: WasmCompiler }).WebAssembly;
+        if (!wasm) return null;
         const pgliteDist = dirname(createRequire(import.meta.url).resolve('@electric-sql/pglite'));
         const wasmPath = join(pgliteDist, 'pglite.wasm');
         const initdbPath = join(pgliteDist, 'initdb.wasm');
         const dataPath = join(pgliteDist, 'pglite.data');
         if (!existsSync(wasmPath) || !existsSync(initdbPath) || !existsSync(dataPath)) return null;
         const [pgliteWasmModule, initdbWasmModule] = await Promise.all([
-          WebAssembly.compile(readFileSync(wasmPath)),
-          WebAssembly.compile(readFileSync(initdbPath)),
+          wasm.compile(new Uint8Array(readFileSync(wasmPath))),
+          wasm.compile(new Uint8Array(readFileSync(initdbPath))),
         ]);
         const dataBytes = readFileSync(dataPath);
         return { pgliteWasmModule, initdbWasmModule, dataBytes };
