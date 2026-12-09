@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { and, asc, eq, gte, lte } from 'drizzle-orm';
+import { and, asc, eq, gte, lte, sql } from 'drizzle-orm';
 import { addDays, predictionListSchema, predictionQuerySchema, toHHMM } from '@diu/shared';
 import type { AppContext } from '../../context.js';
 import type { DB } from '../../db/client.js';
@@ -18,10 +18,22 @@ export async function refreshForecast(ctx: AppContext, from: string, days: numbe
   const settings = await getSettings(ctx.db);
   const request = await buildForecastRequest(ctx.db, dates, ctx.config.dataKey, settings.attendanceFactorColdStart);
   const result = await ctx.ml.forecast(request);
-  for (const row of result.rows) {
-    const values = { expectedMax: row.expectedMax, predicted: row.predicted, p90: row.p90, modelVersion: result.modelVersion, generatedAt: new Date() };
-    await ctx.adminDb.insert(predictions).values({ serviceDate: row.date, timeSlotId: row.timeSlotId, ...values })
-      .onConflictDoUpdate({ target: [predictions.serviceDate, predictions.timeSlotId], set: values });
+  const generatedAt = new Date();
+  for (let i = 0; i < result.rows.length; i += 250) {
+    const chunk = result.rows.slice(i, i + 250);
+    await ctx.adminDb.insert(predictions).values(chunk.map((row) => ({
+      serviceDate: row.date, timeSlotId: row.timeSlotId, expectedMax: row.expectedMax,
+      predicted: row.predicted, p90: row.p90, modelVersion: result.modelVersion, generatedAt,
+    }))).onConflictDoUpdate({
+      target: [predictions.serviceDate, predictions.timeSlotId],
+      set: {
+        expectedMax: sql`excluded.expected_max`,
+        predicted: sql`excluded.predicted`,
+        p90: sql`excluded.p90`,
+        modelVersion: sql`excluded.model_version`,
+        generatedAt: sql`excluded.generated_at`,
+      },
+    });
   }
   return { rows: result.rows.length, modelVersion: result.modelVersion, riders: request.riders.length, sessions: request.sessions.length };
 }

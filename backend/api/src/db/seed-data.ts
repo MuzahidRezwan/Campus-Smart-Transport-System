@@ -4,7 +4,7 @@
  * tests use the small 'sample' timetable below, whose times stay fixed.
  * Also: one semester, three operators, a sample fleet, fee rules and the main admin.
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import { ALL_PERMISSIONS, dhakaDate, parseHHMM, type UserCategory } from '@diu/shared';
 import type { DB } from './client.js';
@@ -67,6 +67,7 @@ export async function seed(db: DB, opts: {
   deterministic?: boolean;
 }): Promise<SeedResult> {
   const idOf = (key: string) => (opts.deterministic ? { id: deterministicUuid(key) } : {});
+  const makeId = (key: string) => (opts.deterministic ? deterministicUuid(key) : randomUUID());
   const timetable = opts.timetable ?? 'diu';
   const sem = opts.semester ?? currentTrimester();
   const [semester] = await db.insert(semesters).values({ ...idOf(`sem:${sem.code}`), ...sem, isCurrent: true }).returning();
@@ -100,27 +101,37 @@ export async function seed(db: DB, opts: {
 
   const routeIds: Record<string, string> = {};
   const slotIds: Record<string, string> = {};
+  const routeRows: (typeof routes.$inferInsert)[] = [];
+  const stopRows: (typeof routeStops.$inferInsert)[] = [];
+  const slotRows: (typeof timeSlots.$inferInsert)[] = [];
+
   if (timetable === 'diu') {
     for (const r of DIU_TIMETABLE) {
-      const [row] = await db.insert(routes).values({ ...idOf(`route:${r.code}`), code: r.code, name: r.name, kind: r.kind, durationMinutes: r.durationMinutes }).returning();
-      routeIds[r.code] = row!.id;
-      await db.insert(routeStops).values([...r.stops.map(([name, lat, lng]) => ({ name, lat, lng })), DSC_STOP].map((s, i) => ({ ...idOf(`stop:${r.code}:${i + 1}`), routeId: row!.id, seq: i + 1, ...s })));
+      const routeId = makeId(`route:${r.code}`);
+      routeIds[r.code] = routeId;
+      routeRows.push({ id: routeId, code: r.code, name: r.name, kind: r.kind, durationMinutes: r.durationMinutes });
+      [...r.stops.map(([name, lat, lng]) => ({ name, lat, lng })), DSC_STOP].forEach((s, i) => {
+        stopRows.push({ id: makeId(`stop:${r.code}:${i + 1}`), routeId, seq: i + 1, ...s });
+      });
       for (const t of r.trips) {
         const audience = t.employeesOnly ? 'faculty' as const : 'student' as const;
-        const [slot] = await db.insert(timeSlots).values({
-          ...idOf(`slot:${r.code}|${audience}|${t.dir}|${t.at}|${t.days}`),
-          routeId: row!.id, direction: t.dir, audience, departureMinutes: parseHHMM(t.at), weekdays: weekdaysFor(t.days),
-          semesterId: semester!.id, note: t.note ?? null,
-        }).returning({ id: timeSlots.id });
-        slotIds[`${r.code}|${audience}|${t.dir}|${t.at}${t.days === 'fri' ? '|fri' : ''}`] = slot!.id;
+        const slotId = makeId(`slot:${r.code}|${audience}|${t.dir}|${t.at}|${t.days}`);
+        slotIds[`${r.code}|${audience}|${t.dir}|${t.at}${t.days === 'fri' ? '|fri' : ''}`] = slotId;
+        slotRows.push({
+          id: slotId, routeId, direction: t.dir, audience, departureMinutes: parseHHMM(t.at),
+          weekdays: weekdaysFor(t.days), semesterId: semester!.id, note: t.note ?? null,
+        });
       }
     }
   }
   for (const r of timetable === 'sample' ? SAMPLE_ROUTES : []) {
     const shuttle = 'shuttle' in r && r.shuttle;
-    const [row] = await db.insert(routes).values({ ...idOf(`route:${r.code}`), code: r.code, name: r.name, kind: shuttle ? 'shuttle' : 'regular', durationMinutes: r.durationMinutes }).returning();
-    routeIds[r.code] = row!.id;
-    await db.insert(routeStops).values([...r.stops.map(([name, lat, lng]) => ({ name, lat, lng })), DSC].map((s, i) => ({ ...idOf(`stop:${r.code}:${i + 1}`), routeId: row!.id, seq: i + 1, ...s })));
+    const routeId = makeId(`route:${r.code}`);
+    routeIds[r.code] = routeId;
+    routeRows.push({ id: routeId, code: r.code, name: r.name, kind: shuttle ? 'shuttle' : 'regular', durationMinutes: r.durationMinutes });
+    [...r.stops.map(([name, lat, lng]) => ({ name, lat, lng })), DSC].forEach((s, i) => {
+      stopRows.push({ id: makeId(`stop:${r.code}:${i + 1}`), routeId, seq: i + 1, ...s });
+    });
     for (const aud of ['student', 'faculty'] as const) {
       if (aud === 'faculty' && (shuttle || r.code === 'R-05')) continue;
       for (const dir of ['to_campus', 'from_campus'] as const) {
@@ -128,12 +139,16 @@ export async function seed(db: DB, opts: {
           let dep = parseHHMM(wave);
           if (dir === 'to_campus') dep -= r.early;
           if (shuttle) dep += 15;
-          const [slot] = await db.insert(timeSlots).values({ ...idOf(`slot:${r.code}|${aud}|${dir}|${wave}`), routeId: row!.id, direction: dir, audience: aud, departureMinutes: dep, weekdays: SERVICE_DAYS, semesterId: semester!.id }).returning({ id: timeSlots.id });
-          slotIds[`${r.code}|${aud}|${dir}|${wave}`] = slot!.id;
+          const slotId = makeId(`slot:${r.code}|${aud}|${dir}|${wave}`);
+          slotIds[`${r.code}|${aud}|${dir}|${wave}`] = slotId;
+          slotRows.push({ id: slotId, routeId, direction: dir, audience: aud, departureMinutes: dep, weekdays: SERVICE_DAYS, semesterId: semester!.id });
         }
       }
     }
   }
+  if (routeRows.length) await db.insert(routes).values(routeRows);
+  if (stopRows.length) await db.insert(routeStops).values(stopRows);
+  if (slotRows.length) await db.insert(timeSlots).values(slotRows);
 
   await db.insert(feeRules).values(Object.entries(SAMPLE_FEES).map(([category, amountBdt]) => ({ ...idOf(`fee:${sem.code}:${category}`), semesterId: semester!.id, category: category as UserCategory, amountBdt })));
 

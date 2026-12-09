@@ -2,6 +2,7 @@
  * Vercel Functions entrypoint for the Express API.
  * Mounts the app under /api and lazily initializes PostgreSQL on first request.
  */
+import { randomUUID } from 'node:crypto';
 import express, { type Express } from 'express';
 import { eq, sql } from 'drizzle-orm';
 import { addDays, dhakaDate } from '@diu/shared';
@@ -10,10 +11,11 @@ import { buildContext } from './bootstrap.js';
 import { loadConfig } from './config.js';
 import type { AppContext } from './context.js';
 import { populateDemoData } from './db/demo-seed.js';
-import { seed } from './db/seed-data.js';
-import { predictions, routes, timeSlots } from './db/schema.js';
+import { deterministicUuid, seed } from './db/seed-data.js';
+import { allocationBuses, allocations, predictions, routes, timeSlots } from './db/schema.js';
 import { logger } from './logger.js';
-import { greedyPlan, upsertAllocation } from './modules/allocations/service.js';
+import { greedyPlan } from './modules/allocations/service.js';
+import { windowFor } from './modules/common.js';
 import { refreshForecast } from './modules/predictions/routes.js';
 import { getSettings } from './lib/settings.js';
 
@@ -26,47 +28,76 @@ function resolveVercelOrigin(): string | undefined {
   return host ? `https://${host.replace(/^https?:\/\//, '')}` : undefined;
 }
 
-async function ensureDemoReady(ctx: AppContext): Promise<void> {
-  if (!ctx.config.DEMO_MODE) return;
+async function seedScheduleAndAllocations(ctx: AppContext, adminUserId: string, deterministic: boolean): Promise<void> {
+  const today = dhakaDate();
+  try {
+    await refreshForecast(ctx, today, 7);
+  } catch (err) {
+    logger.warn({ err }, 'Initial ML forecast failed during demo warm-up');
+  }
+
+  const settings = await getSettings(ctx.db);
+  const now = new Date();
+  let published = 0;
+  for (let i = 0; published < 4 && i < 8; i++) {
+    const day = addDays(today, i);
+    const preds = await ctx.adminDb.select({ p: predictions, slot: timeSlots, route: routes }).from(predictions)
+      .innerJoin(timeSlots, eq(timeSlots.id, predictions.timeSlotId)).innerJoin(routes, eq(routes.id, timeSlots.routeId))
+      .where(eq(predictions.serviceDate, day));
+    if (!preds.length) continue;
+    const bySlot = new Map(preds.map((x) => [x.p.timeSlotId, x]));
+    const plan = await greedyPlan(
+      ctx.adminDb,
+      day,
+      preds.map((x) => ({ timeSlotId: x.p.timeSlotId, target: Math.ceil(x.p.p90 * (1 + settings.allocationBufferPct)) })),
+    );
+    const allocRows: (typeof allocations.$inferInsert)[] = [];
+    const allocBusRows: (typeof allocationBuses.$inferInsert)[] = [];
+    for (const item of plan) {
+      if (!item.busIds.length) continue;
+      const meta = bySlot.get(item.timeSlotId);
+      if (!meta) continue;
+      const w = windowFor(meta.slot, meta.route);
+      const allocationId = deterministic ? deterministicUuid(`alloc:${day}:${item.timeSlotId}`) : randomUUID();
+      allocRows.push({
+        id: allocationId, serviceDate: day, timeSlotId: item.timeSlotId, status: 'published',
+        createdBy: adminUserId, updatedBy: adminUserId, publishedAt: now, createdAt: now, updatedAt: now,
+      });
+      for (const busId of item.busIds) {
+        allocBusRows.push({ allocationId, busId, serviceDate: day, windowStart: w.start, windowEnd: w.end });
+      }
+    }
+    if (allocRows.length) await ctx.adminDb.insert(allocations).values(allocRows).onConflictDoNothing();
+    if (allocBusRows.length) await ctx.adminDb.insert(allocationBuses).values(allocBusRows).onConflictDoNothing();
+    published++;
+  }
+  logger.info({ today, published }, 'Demo schedule warmed');
+}
+
+async function ensureDemoReady(ctx: AppContext): Promise<{ scheduleReady: Promise<void> }> {
+  if (!ctx.config.DEMO_MODE) return { scheduleReady: Promise.resolve() };
   const useLock = Boolean(ctx.config.DATABASE_URL);
   const lockId = 710215;
   if (useLock) await ctx.db.execute(sql`select pg_advisory_lock(${lockId})`);
   try {
     const existing = await ctx.db.execute(sql`select count(*)::int as n from semesters`);
     const count = Number(((existing as unknown as { rows: { n: number }[] }).rows[0] ?? { n: 0 }).n);
-    if (count > 0) return;
+    if (count > 0) return { scheduleReady: Promise.resolve() };
 
     const deterministic = !ctx.config.DATABASE_URL;
     const seeded = await seed(ctx.db, { adminPassword: ctx.config.DEMO_ADMIN_PASSWORD ?? 'diu-demo-2026', deterministic });
     await populateDemoData(ctx.db, ctx.config.dataKey, { deterministic });
 
-    const today = dhakaDate();
-    try {
-      await refreshForecast(ctx, today, 7);
-    } catch (err) {
-      logger.warn({ err }, 'Initial ML forecast failed during demo warm-up');
+    if (useLock) {
+      await seedScheduleAndAllocations(ctx, seeded.mainAdmin.userId, deterministic);
+      return { scheduleReady: Promise.resolve() };
     }
-
-    const settings = await getSettings(ctx.db);
-    let published = 0;
-    for (let i = 0; published < 4 && i < 8; i++) {
-      const day = addDays(today, i);
-      const preds = await ctx.adminDb.select({ p: predictions, slot: timeSlots, route: routes }).from(predictions)
-        .innerJoin(timeSlots, eq(timeSlots.id, predictions.timeSlotId)).innerJoin(routes, eq(routes.id, timeSlots.routeId))
-        .where(eq(predictions.serviceDate, day));
-      if (!preds.length) continue;
-      const plan = await greedyPlan(
-        ctx.adminDb,
-        day,
-        preds.map((x) => ({ timeSlotId: x.p.timeSlotId, target: Math.ceil(x.p.p90 * (1 + settings.allocationBufferPct)) })),
-      );
-      for (const item of plan) {
-        if (!item.busIds.length) continue;
-        await upsertAllocation(ctx.adminDb, { serviceDate: day, timeSlotId: item.timeSlotId, busIds: item.busIds, status: 'published' }, seeded.mainAdmin.userId).catch(() => undefined);
-      }
-      published++;
-    }
-    logger.info({ today, published }, 'Demo database seeded');
+    // On embedded in-memory PGlite, run ML forecast + allocation warm-up in the background so
+    // auth, session refresh, and core views answer immediately without waiting on Python cold-start.
+    const scheduleReady = seedScheduleAndAllocations(ctx, seeded.mainAdmin.userId, deterministic).catch((err) => {
+      logger.warn({ err }, 'Background demo schedule warm-up failed');
+    });
+    return { scheduleReady };
   } finally {
     if (useLock) await ctx.db.execute(sql`select pg_advisory_unlock(${lockId})`).catch(() => undefined);
   }
@@ -95,12 +126,20 @@ async function initHandler(): Promise<Express> {
   }
   const config = loadConfig(env, (m) => logger.warn(m));
   const { ctx } = await buildContext(config, { migrate: true });
-  await ensureDemoReady(ctx);
+  const { scheduleReady } = await ensureDemoReady(ctx);
 
   const apiApp = createApp(ctx);
   const root = express();
   root.disable('x-powered-by');
-  root.use(config.basePath || '/api', apiApp);
+  const basePath = config.basePath || '/api';
+  root.use(basePath, (req, _res, next) => {
+    if (/^\/(me\/(schedule|my-bus)|admin\/(predictions|allocations|fleet\/availability|reports)|boarding)(\/|$)/.test(req.path)) {
+      void scheduleReady.then(() => next(), next);
+      return;
+    }
+    next();
+  });
+  root.use(basePath, apiApp);
   return root;
 }
 

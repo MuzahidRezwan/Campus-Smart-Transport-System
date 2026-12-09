@@ -141,14 +141,39 @@ export async function busOptions(db: DB, date: string, timeSlotId: string) {
 
 /** Local fallback when the ML optimizer is unreachable: fill each empty slot in time order. */
 export async function greedyPlan(db: DB, date: string, demands: { timeSlotId: string; target: number }[]) {
-  const plans: { timeSlotId: string; busIds: string[]; seats: number; shortfall: number }[] = [];
+  if (!demands.length) return [];
+  const demandIds = demands.map((d) => d.timeSlotId);
+  const [slotList, busList, out, busyRows] = await Promise.all([
+    db.select({ slot: timeSlots, route: routes }).from(timeSlots).innerJoin(routes, eq(routes.id, timeSlots.routeId)).where(inArray(timeSlots.id, demandIds)),
+    db.select({
+      id: buses.id, code: buses.code, operatorCode: operators.code, capacity: buses.seatCapacity,
+      pool: buses.pool, isActive: buses.isActive, operatorActive: operators.isActive,
+    }).from(buses).innerJoin(operators, eq(operators.id, buses.operatorId)).orderBy(asc(buses.code)),
+    unavailableBusIds(db, date),
+    db.select({
+      busId: allocationBuses.busId, timeSlotId: allocations.timeSlotId,
+      start: allocationBuses.windowStart, end: allocationBuses.windowEnd,
+    }).from(allocationBuses)
+      .innerJoin(allocations, eq(allocations.id, allocationBuses.allocationId))
+      .where(and(eq(allocationBuses.serviceDate, date), ne(allocations.status, 'cancelled'))),
+  ]);
+  const slotById = new Map(slotList.map((r) => [r.slot.id, r]));
+  const activeBuses = busList.filter((b) => b.isActive && b.operatorActive && !out.has(b.id));
   const reserved: { busId: string; start: number; end: number }[] = [];
-  const slotRows = await Promise.all(demands.map(async (d) => ({ d, ...(await getSlotWithRoute(db, d.timeSlotId)) })));
-  slotRows.sort((a, b) => a.slot.departureMinutes - b.slot.departureMinutes);
+
+  const plans: { timeSlotId: string; busIds: string[]; seats: number; shortfall: number }[] = [];
+  const slotRows = demands.map((d) => {
+    const found = slotById.get(d.timeSlotId);
+    if (!found) throw new HttpError(404, 'not_found', 'Time slot not found');
+    return { d, ...found };
+  }).sort((a, b) => a.slot.departureMinutes - b.slot.departureMinutes);
+
   for (const { d, slot, route } of slotRows) {
-    const opts = await busOptions(db, date, d.timeSlotId);
     const w = windowFor(slot, route);
-    const free = opts.buses.filter((b) => b.samePool && !b.blockedReason && !b.conflict && !reserved.some((r) => r.busId === b.id && r.start < w.end && w.start < r.end));
+    const free = activeBuses.filter((b) =>
+      b.pool === slot.audience
+      && !busyRows.some((x) => x.busId === b.id && x.timeSlotId !== d.timeSlotId && x.start < w.end && w.start < x.end)
+      && !reserved.some((r) => r.busId === b.id && r.start < w.end && w.start < r.end));
     const picked = pickBuses(d.target, free.map((b) => ({ id: b.id, code: b.code, operatorCode: b.operatorCode, capacity: b.capacity })));
     const seats = picked.reduce((t, b) => t + b.capacity, 0);
     picked.forEach((b) => reserved.push({ busId: b.id!, start: w.start, end: w.end }));

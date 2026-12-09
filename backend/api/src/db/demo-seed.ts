@@ -2,6 +2,7 @@
  * Populates a seeded database with realistic demo data: SWE/CSE routines,
  * ~900 student and 40 faculty card holders, payments, requests, tickets and notices.
  */
+import { randomUUID } from 'node:crypto';
 import { eq, sql } from 'drizzle-orm';
 import { addDays, dhakaDate } from '@diu/shared';
 import type { DB } from './client.js';
@@ -15,6 +16,7 @@ import { nextTicketNumber } from '../modules/tickets/routes.js';
 
 export async function populateDemoData(db: DB, key: Buffer, opts: { deterministic?: boolean } = {}): Promise<{ students: number; faculty: number; skipped?: boolean }> {
   const idOf = (k: string) => (opts.deterministic ? { id: deterministicUuid(k) } : {});
+  const makeId = (k: string) => (opts.deterministic ? deterministicUuid(k) : randomUUID());
   let seed = 20261119;
   const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
   const pick = <T,>(xs: readonly T[]) => xs[Math.floor(rnd() * xs.length)]!;
@@ -76,23 +78,30 @@ export async function populateDemoData(db: DB, key: Buffer, opts: { deterministi
     return b >= 39 && b <= 45 ? String(b) : String(39 + Math.floor(rnd() * 7));
   }
   let tranN = 1;
+  const userRows: (typeof users.$inferInsert)[] = [];
+  const profileRows: (typeof userProfiles.$inferInsert)[] = [];
+  const cardRows: (typeof transportCards.$inferInsert)[] = [];
+  const paymentRows: (typeof payments.$inferInsert)[] = [];
+
   for (const uid of ids) {
     const p = (await directory.lookup(uid))!;
     const route = namedRoute[uid] ?? pick(weighted);
     const category = namedRoute[uid] ? p.category : p.category === 'hall_resident' && route.kind !== 'shuttle' ? 'student_tri_semester' : p.category;
-    const [u] = await db.insert(users).values({ ...idOf(`user:${uid}`), universityId: uid, name: p.name, role: 'student', category, homeRouteId: route.id }).returning({ id: users.id });
-    await db.insert(userProfiles).values({ userId: u!.id, department: deptOf.get(uid) === 'CSE' ? 'Computer Science and Engineering' : 'Software Engineering', batch: demoBatch(uid, p.batch), section: DEMO_PEOPLE[uid]?.section ?? p.section, phone: p.phone, email: p.email });
+    const userId = makeId(`user:${uid}`);
+    userRows.push({ id: userId, universityId: uid, name: p.name, role: 'student', category, homeRouteId: route.id });
+    profileRows.push({ userId, department: deptOf.get(uid) === 'CSE' ? 'Computer Science and Engineering' : 'Software Engineering', batch: demoBatch(uid, p.batch), section: DEMO_PEOPLE[uid]?.section ?? p.section, phone: p.phone, email: p.email });
     const paidOn = addDays(today, -Math.floor(rnd() * 14));
     let paidAt = new Date(`${paidOn}T${String(8 + Math.floor(rnd() * 14)).padStart(2, '0')}:${String(Math.floor(rnd() * 60)).padStart(2, '0')}:00+06:00`);
     if (paidAt > new Date()) paidAt = new Date(Date.now() - Math.floor(rnd() * 6 * 3600_000));
-    const [card] = await db.insert(transportCards).values({ ...idOf(`card:${uid}`), userId: u!.id, semesterId: sem.id, routeId: route.id, status: 'active', source: 'payment', issuedAt: paidAt, expiresOn: sem.endsOn, qrSecretEnc: encrypt(key, randomToken(32)) }).returning({ id: transportCards.id });
+    const cardId = makeId(`card:${uid}`);
+    cardRows.push({ id: cardId, userId, semesterId: sem.id, routeId: route.id, status: 'active', source: 'payment', issuedAt: paidAt, expiresOn: sem.endsOn, qrSecretEnc: encrypt(key, randomToken(32)) });
     const amount = SAMPLE_FEES[category];
     if (rnd() < 0.05) {
       const failTran = `DIU-TC-${paidOn.slice(2).replace(/-/g, '')}-F${String(tranN++).padStart(4, '0')}`;
-      await db.insert(payments).values({ ...idOf(`pay:${failTran}`), userId: u!.id, cardId: card!.id, semesterId: sem.id, amountBdt: amount, gateway: 'sslcommerz', tranId: failTran, status: 'failed', method: 'bKash', failureReason: 'Insufficient balance', createdAt: new Date(paidAt.getTime() - 600_000) });
+      paymentRows.push({ ...idOf(`pay:${failTran}`), userId, cardId, semesterId: sem.id, amountBdt: amount, gateway: 'sslcommerz', tranId: failTran, status: 'failed', method: 'bKash', failureReason: 'Insufficient balance', createdAt: new Date(paidAt.getTime() - 600_000) });
     }
     const okTran = `DIU-TC-${paidOn.slice(2).replace(/-/g, '')}-${String(tranN++).padStart(5, '0')}`;
-    await db.insert(payments).values({ ...idOf(`pay:${okTran}`), userId: u!.id, cardId: card!.id, semesterId: sem.id, amountBdt: amount, gateway: 'sslcommerz', tranId: okTran, status: 'success', method: pick(METHODS), createdAt: paidAt, paidAt });
+    paymentRows.push({ ...idOf(`pay:${okTran}`), userId, cardId, semesterId: sem.id, amountBdt: amount, gateway: 'sslcommerz', tranId: okTran, status: 'success', method: pick(METHODS), createdAt: paidAt, paidAt });
   }
 
   /* ---------- faculty riders who teach in those routines ---------- */
@@ -101,10 +110,16 @@ export async function populateDemoData(db: DB, key: Buffer, opts: { deterministi
     const uid = `7104${String(10 + i).padStart(2, '0')}`;
     const route = pick(staffRoutes.length ? staffRoutes : regular);
     const named = DEMO_PEOPLE[uid];
-    const [u] = await db.insert(users).values({ ...idOf(`user:${uid}`), universityId: uid, name: named?.name ?? `Faculty ${initial}`, role: 'faculty', category: 'faculty', homeRouteId: route.id }).returning({ id: users.id });
-    await db.insert(userProfiles).values({ userId: u!.id, department: 'Software Engineering', teacherInitial: named?.teacherInitial ?? initial, designation: named?.designation ?? 'Lecturer' });
-    await db.insert(transportCards).values({ ...idOf(`card:${uid}`), userId: u!.id, semesterId: sem.id, routeId: route.id, status: 'active', source: 'payment', issuedAt: new Date(), expiresOn: sem.endsOn, qrSecretEnc: encrypt(key, randomToken(32)) });
+    const userId = makeId(`user:${uid}`);
+    userRows.push({ id: userId, universityId: uid, name: named?.name ?? `Faculty ${initial}`, role: 'faculty', category: 'faculty', homeRouteId: route.id });
+    profileRows.push({ userId, department: 'Software Engineering', teacherInitial: named?.teacherInitial ?? initial, designation: named?.designation ?? 'Lecturer' });
+    cardRows.push({ id: makeId(`card:${uid}`), userId, semesterId: sem.id, routeId: route.id, status: 'active', source: 'payment', issuedAt: new Date(), expiresOn: sem.endsOn, qrSecretEnc: encrypt(key, randomToken(32)) });
   }
+
+  for (let i = 0; i < userRows.length; i += 300) await db.insert(users).values(userRows.slice(i, i + 300));
+  for (let i = 0; i < profileRows.length; i += 300) await db.insert(userProfiles).values(profileRows.slice(i, i + 300));
+  for (let i = 0; i < cardRows.length; i += 300) await db.insert(transportCards).values(cardRows.slice(i, i + 300));
+  for (let i = 0; i < paymentRows.length; i += 300) await db.insert(payments).values(paymentRows.slice(i, i + 300));
 
   /* ---------- things waiting for the transport office ---------- */
   for (const [uid, note] of [['232-35-812', 'Sports quota, letter from the Proctor'], ['241-11-205', 'Payment failed twice, asking to pay in cash']] as const) {
