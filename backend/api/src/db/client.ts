@@ -19,19 +19,36 @@ export interface Database {
   close(): Promise<void>;
 }
 
-function resolveAsset(rel: string, fallbackSubpath: string): string {
-  const candidates = [
-    fileURLToPath(new URL(rel, import.meta.url)),
-    resolve(process.cwd(), fallbackSubpath),
-    resolve(process.cwd(), 'backend/api', fallbackSubpath),
-    fileURLToPath(new URL(`./${fallbackSubpath}`, import.meta.url)),
-    fileURLToPath(new URL(`../${fallbackSubpath}`, import.meta.url)),
-  ];
-  return candidates.find((p) => existsSync(p)) ?? candidates[0]!;
-}
+// Static file URLs allow serverless bundlers (@vercel/nft) to trace Drizzle files cleanly.
+const BUNDLED_DRIZZLE_FILES = [
+  fileURLToPath(new URL('../../drizzle/meta/_journal.json', import.meta.url)),
+  fileURLToPath(new URL('../../drizzle/0000_init.sql', import.meta.url)),
+  fileURLToPath(new URL('../../drizzle/0001_privacy_boundary.sql', import.meta.url)),
+  fileURLToPath(new URL('../../drizzle/0002_ticket_number_sequences.sql', import.meta.url)),
+  fileURLToPath(new URL('../../drizzle/0003_time_slot_note.sql', import.meta.url)),
+  fileURLToPath(new URL('../../drizzle/0004_operator_settings.sql', import.meta.url)),
+  fileURLToPath(new URL('../../drizzle/0005_flexible_fees.sql', import.meta.url)),
+  fileURLToPath(new URL('../../drizzle/0006_pay_later.sql', import.meta.url)),
+  fileURLToPath(new URL('../../drizzle/0007_id_card_boarding.sql', import.meta.url)),
+  fileURLToPath(new URL('../../drizzle/0008_routine_source_status.sql', import.meta.url)),
+  fileURLToPath(new URL('../../drizzle/grants.sql', import.meta.url)),
+  fileURLToPath(new URL('../../drizzle/roles.sql', import.meta.url)),
+];
+BUNDLED_DRIZZLE_FILES.forEach((p) => { existsSync(p); });
 
-export const MIGRATIONS_DIR = resolveAsset('../../drizzle', 'drizzle');
-const GRANTS_FILE = resolveAsset('../../drizzle/grants.sql', 'drizzle/grants.sql');
+export const MIGRATIONS_DIR = [
+  dirname(dirname(BUNDLED_DRIZZLE_FILES[0]!)),
+  resolve(process.cwd(), 'drizzle'),
+  resolve(process.cwd(), 'backend/api/drizzle'),
+  fileURLToPath(new URL('./drizzle', import.meta.url)),
+  fileURLToPath(new URL('../drizzle', import.meta.url)),
+].find((p) => existsSync(join(p, 'meta/_journal.json'))) ?? dirname(dirname(BUNDLED_DRIZZLE_FILES[0]!));
+
+const GRANTS_FILE = [
+  BUNDLED_DRIZZLE_FILES[10]!,
+  resolve(process.cwd(), 'drizzle/grants.sql'),
+  resolve(process.cwd(), 'backend/api/drizzle/grants.sql'),
+].find((p) => existsSync(p)) ?? BUNDLED_DRIZZLE_FILES[10]!;
 
 /**
  * Re-applies table grants for the production roles (drizzle/grants.sql).

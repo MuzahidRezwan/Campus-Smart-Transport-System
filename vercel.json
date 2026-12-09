@@ -18,7 +18,7 @@
       "installCommand": "([ -d shared ] || cd ../..) && npm ci --include=dev",
       "buildCommand": "([ -d shared ] || cd ../..) && npm run build -w @diu/shared",
       "functions": {
-        "src/index.ts": {
+        "src/**/*": {
           "includeFiles": "drizzle/**"
         }
       },
