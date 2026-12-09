@@ -21,7 +21,7 @@ export async function ensureDemoUser(ctx: AppContext, universityId: string, role
   if (existing) return existing;
   if (!isStatelessDemo(ctx) || roleHint === 'authority') return null;
   const person = await ctx.directory.lookup(universityId).catch(() => null);
-  if (!person || person.role === 'authority') return null;
+  if (!person) return null;
   const [created] = await ctx.db.insert(users)
     .values({ universityId: person.universityId, name: person.name, role: person.role, category: person.category, lastLoginAt: new Date() })
     .onConflictDoNothing()
