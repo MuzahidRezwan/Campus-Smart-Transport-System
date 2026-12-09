@@ -28,8 +28,9 @@ function resolveVercelOrigin(): string | undefined {
 
 async function ensureDemoReady(ctx: AppContext): Promise<void> {
   if (!ctx.config.DEMO_MODE) return;
+  const useLock = Boolean(ctx.config.DATABASE_URL);
   const lockId = 710215;
-  await ctx.db.execute(sql`select pg_advisory_lock(${lockId})`);
+  if (useLock) await ctx.db.execute(sql`select pg_advisory_lock(${lockId})`);
   try {
     const existing = await ctx.db.execute(sql`select count(*)::int as n from semesters`);
     const count = Number(((existing as unknown as { rows: { n: number }[] }).rows[0] ?? { n: 0 }).n);
@@ -66,19 +67,19 @@ async function ensureDemoReady(ctx: AppContext): Promise<void> {
     }
     logger.info({ today, published }, 'Demo database seeded');
   } finally {
-    await ctx.db.execute(sql`select pg_advisory_unlock(${lockId})`).catch(() => undefined);
+    if (useLock) await ctx.db.execute(sql`select pg_advisory_unlock(${lockId})`).catch(() => undefined);
   }
 }
 
 async function initHandler(): Promise<Express> {
-  if (!process.env.DATABASE_URL) {
+  const isDemo = process.env.DEMO_MODE === 'true';
+  if (!process.env.DATABASE_URL && !isDemo) {
     throw Object.assign(new Error('DATABASE_URL is not configured yet. Connect Neon or Postgres in Vercel Project Storage and redeploy.'), {
       statusCode: 503,
       code: 'database_not_configured',
     });
   }
   const origin = resolveVercelOrigin();
-  const isDemo = process.env.DEMO_MODE === 'true';
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     ...(isDemo ? { NODE_ENV: 'development' } : {}),
@@ -87,6 +88,10 @@ async function initHandler(): Promise<Express> {
     WEB_APP_URL: process.env.WEB_APP_URL ?? origin ?? 'http://localhost:5173',
     CORS_ORIGINS: process.env.CORS_ORIGINS ?? [origin, process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : undefined].filter(Boolean).join(','),
   };
+  if (!env.DATABASE_URL && isDemo) {
+    // Embedded PGlite demo database runs in memory on serverless when no external Postgres is attached.
+    env.PGLITE_DIR ??= 'memory://';
+  }
   const config = loadConfig(env, (m) => logger.warn(m));
   const { ctx } = await buildContext(config, { migrate: true });
   await ensureDemoReady(ctx);
@@ -111,7 +116,7 @@ function getHandler(): Promise<Express> {
 const entry = express();
 entry.disable('x-powered-by');
 entry.get(['/api/health', '/health'], (req, res, next) => {
-  if (process.env.DATABASE_URL) return next();
+  if (process.env.DATABASE_URL || process.env.DEMO_MODE === 'true') return next();
   res.json({ ok: true, dbConfigured: false });
 });
 entry.use(async (req, res, next) => {

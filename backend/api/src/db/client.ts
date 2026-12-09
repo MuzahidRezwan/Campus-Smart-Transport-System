@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { createRequire } from 'node:module';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sql } from 'drizzle-orm';
 import type { PgDatabase } from 'drizzle-orm/pg-core';
@@ -44,6 +45,31 @@ export async function applyGrants(db: DB): Promise<boolean> {
     .split(';').map((s) => s.trim()).filter(Boolean);
   for (const statement of statements) await db.execute(sql.raw(statement));
   return true;
+}
+
+let pgliteBundleP: Promise<{ pgliteWasmModule: WebAssembly.Module; initdbWasmModule: WebAssembly.Module; dataBytes: Buffer } | null> | null = null;
+
+async function loadPgliteBundle() {
+  if (!pgliteBundleP) {
+    pgliteBundleP = (async () => {
+      try {
+        const pgliteDist = dirname(createRequire(import.meta.url).resolve('@electric-sql/pglite'));
+        const wasmPath = join(pgliteDist, 'pglite.wasm');
+        const initdbPath = join(pgliteDist, 'initdb.wasm');
+        const dataPath = join(pgliteDist, 'pglite.data');
+        if (!existsSync(wasmPath) || !existsSync(initdbPath) || !existsSync(dataPath)) return null;
+        const [pgliteWasmModule, initdbWasmModule] = await Promise.all([
+          WebAssembly.compile(readFileSync(wasmPath)),
+          WebAssembly.compile(readFileSync(initdbPath)),
+        ]);
+        const dataBytes = readFileSync(dataPath);
+        return { pgliteWasmModule, initdbWasmModule, dataBytes };
+      } catch {
+        return null;
+      }
+    })();
+  }
+  return pgliteBundleP;
 }
 
 /**
@@ -103,7 +129,15 @@ export async function connect(opts: {
   const { drizzle } = await import('drizzle-orm/pglite');
   // PGlite creates its own folder but not the parents (.data/ is missing in a fresh clone).
   if (opts.pgliteDir && !opts.pgliteDir.includes('://')) mkdirSync(dirname(opts.pgliteDir), { recursive: true });
-  const client = new PGlite(opts.pgliteDir);
+  const bundle = await loadPgliteBundle();
+  const client = bundle
+    ? new PGlite({
+        dataDir: opts.pgliteDir,
+        pgliteWasmModule: bundle.pgliteWasmModule,
+        initdbWasmModule: bundle.initdbWasmModule,
+        fsBundle: new Blob([new Uint8Array(bundle.dataBytes)]),
+      })
+    : new PGlite(opts.pgliteDir);
   const pg = drizzle(client, { schema });
   if (opts.migrate ?? true) {
     const { migrate } = await import('drizzle-orm/pglite/migrator');
