@@ -40,7 +40,10 @@ function run(cmd, cmdArgs, opts = {}) {
   const shell = WIN && !isAbsolute(cmd);
   const common = { cwd: ROOT, stdio: opts.quiet ? 'pipe' : 'inherit', env: { ...process.env, ...opts.env } };
   const r = shell ? spawnSync(shellLine(cmd, cmdArgs), { ...common, shell: true }) : spawnSync(cmd, cmdArgs, common);
-  if (r.status !== 0) fail(`${cmd} ${cmdArgs.join(' ')} failed${opts.quiet ? `:\n${r.stderr?.toString().slice(-2000)}` : ''}`);
+  if (r.status !== 0) {
+    const out = [r.stdout?.toString().trim(), r.stderr?.toString().trim()].filter(Boolean).join('\n').slice(-2000);
+    fail(`${cmd} ${cmdArgs.join(' ')} failed${opts.quiet && out ? `:\n${out}` : ''}`);
+  }
   return r;
 }
 

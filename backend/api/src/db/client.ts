@@ -64,8 +64,8 @@ export async function applyGrants(db: DB): Promise<boolean> {
   return true;
 }
 
-type WasmCompiler = { compile(bytes: Uint8Array): Promise<WebAssembly.Module> };
-let pgliteBundleP: Promise<{ pgliteWasmModule: WebAssembly.Module; initdbWasmModule: WebAssembly.Module; dataBytes: Buffer } | null> | null = null;
+type WasmCompiler = { compile(bytes: Uint8Array): Promise<unknown> };
+let pgliteBundleP: Promise<{ pgliteWasmModule: unknown; initdbWasmModule: unknown; dataBytes: Buffer } | null> | null = null;
 
 async function loadPgliteBundle() {
   if (!pgliteBundleP) {
@@ -153,8 +153,8 @@ export async function connect(opts: {
   const client = bundle
     ? new PGlite({
         dataDir: opts.pgliteDir,
-        pgliteWasmModule: bundle.pgliteWasmModule,
-        initdbWasmModule: bundle.initdbWasmModule,
+        pgliteWasmModule: bundle.pgliteWasmModule as never,
+        initdbWasmModule: bundle.initdbWasmModule as never,
         fsBundle: new Blob([new Uint8Array(bundle.dataBytes)]),
       })
     : new PGlite(opts.pgliteDir);
